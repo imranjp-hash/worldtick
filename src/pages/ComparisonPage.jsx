@@ -112,6 +112,41 @@ export default function ComparisonPage() {
           </Link>
         </div>
       </section>
+
+      {fromCity === "athens" && toCity === "dubai" && (
+        <section
+          aria-labelledby="athens-dubai-seasonal-heading"
+          style={{ ...styles.card, ...styles.seasonalCard }}
+        >
+          <h2 id="athens-dubai-seasonal-heading" style={styles.seasonalHeading}>
+            Why the Athens–Dubai time difference changes
+          </h2>
+          <p>
+            Athens observes daylight saving time; Dubai does not. Dubai stays at
+            UTC+4 all year, while Athens changes from UTC+2 in winter to UTC+3 in
+            summer. Dubai is therefore 2 hours ahead in winter and 1 hour ahead
+            during Athens daylight saving time.
+          </p>
+          <ul style={styles.seasonalExamples}>
+            <li>
+              <strong><time dateTime="2027-01-15">January 15, 2027</time>:</strong>{" "}
+              9:00 AM in Athens (UTC+2) is 11:00 AM in Dubai (UTC+4), the same day.
+              Dubai is 2 hours ahead.
+            </li>
+            <li>
+              <strong><time dateTime="2027-07-15">July 15, 2027</time>:</strong>{" "}
+              9:00 AM in Athens (UTC+3) is 10:00 AM in Dubai (UTC+4), the same day.
+              Dubai is 1 hour ahead.
+            </li>
+          </ul>
+          <p>
+            <Link to="/time-difference?from=athens&to=dubai" style={styles.link}>
+              Check your date in the Athens–Dubai Time Difference calculator
+            </Link>
+            . Select “Specific date &amp; time” to enter your Athens date and time.
+          </p>
+        </section>
+      )}
     </div>
   );
 }
@@ -160,6 +195,26 @@ const styles = {
     border: "1px solid rgba(255,255,255,0.11)",
     boxShadow: "0 30px 80px rgba(0,0,0,0.35)",
     textAlign: "center",
+  },
+
+  seasonalCard: {
+    marginTop: "28px",
+    padding: "clamp(20px, 4vw, 42px)",
+    textAlign: "left",
+    fontSize: "1rem",
+    lineHeight: 1.7,
+  },
+
+  seasonalHeading: {
+    fontSize: "1.5rem",
+    lineHeight: 1.3,
+    marginTop: 0,
+  },
+
+  seasonalExamples: {
+    display: "grid",
+    gap: "16px",
+    paddingLeft: "22px",
   },
 
   direction: {
