@@ -50,6 +50,15 @@ async function createHarness() {
       };
     },
   };
+  // Seed the existing HTML metadata so navigation verifies reuse as well as creation.
+  const html = await read("index.html");
+  for (const [, tagName, attributes] of html.matchAll(/<(meta|link)\b([^>]*?)>/g)) {
+    const element = document.createElement(tagName);
+    for (const [, name, value] of attributes.matchAll(/([\w:-]+)\s*=\s*"([^"]*)"/g)) {
+      element.setAttribute(name, value);
+    }
+    document.head.appendChild(element);
+  }
   let currentUrl = new URL("https://www.youhora.com/");
   let previousPathname;
   const context = vm.createContext({
@@ -82,7 +91,7 @@ async function createHarness() {
       robots: document.head.querySelector('meta[name="robots"]').attributes.content,
     };
   }
-  return { render };
+  return { render, elements, document };
 }
 
 test("one route-aware canonical covers homepage, city, country, comparison, calculator and planner", async () => {
@@ -217,4 +226,39 @@ test("invalid routes retain noindex and their own canonical", async () => {
     href: "https://www.youhora.com/not-a-route",
     robots: "noindex, follow",
   });
+});
+
+
+test("Athens-Dubai pilot preserves canonical policy and reuses every metadata element", async () => {
+  const { render, elements, document } = await createHarness();
+  const selectors = [
+    ["name", "description"], ["name", "robots"], ["property", "og:url"],
+    ["property", "og:title"], ["property", "og:description"],
+    ["name", "twitter:title"], ["name", "twitter:description"],
+  ];
+  for (const [route, canonical, title] of [
+    ["/compare/athens/dubai", "/compare/athens/dubai", "Time Difference Between Athens and Dubai | YouHora"],
+    ["/compare/athens/dubai/?source=pilot", "/compare/athens/dubai", "Time Difference Between Athens and Dubai | YouHora"],
+    ["/compare/dubai/athens", "/compare/dubai/athens", "Time Difference Between Dubai and Athens | YouHora"],
+    ["/time-difference?from=athens&to=dubai", "/time-difference", "Time Difference Calculator | YouHora"],
+    ["/compare/athens/dubai", "/compare/athens/dubai", "Time Difference Between Athens and Dubai | YouHora"],
+  ]) {
+    for (let repeat = 0; repeat < 2; repeat += 1) {
+      assert.deepEqual(render(route), { href: "https://www.youhora.com" + canonical, robots: "index, follow" });
+      assert.equal(document.title, title);
+      for (const [attribute, value] of selectors) {
+        assert.equal(elements.filter((element) => element.tagName === "meta" && element.attributes[attribute] === value).length, 1, route + ": " + value);
+      }
+      for (const [attribute, value] of [["property", "og:title"], ["name", "twitter:title"]]) {
+        assert.equal(document.head.querySelector('meta[' + attribute + '="' + value + '"]').attributes.content, title);
+      }
+      assert.equal(document.head.querySelector('meta[property="og:url"]').attributes.content, "https://www.youhora.com" + canonical);
+      if (canonical === "/compare/athens/dubai") {
+        const description = "Compare the current local time and time difference between Athens, Greece and Dubai, United Arab Emirates.";
+        for (const [attribute, value] of [["name", "description"], ["property", "og:description"], ["name", "twitter:description"]]) {
+          assert.equal(document.head.querySelector('meta[' + attribute + '="' + value + '"]').attributes.content, description);
+        }
+      }
+    }
+  }
 });
