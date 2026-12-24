@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
-import { matchPath } from "react-router-dom";
+import { matchPath, matchRoutes } from "react-router-dom";
 import { build } from "vite";
 import React from "react";
 import { cities } from "../src/data/cities.js";
@@ -261,4 +262,133 @@ test("Athens-Dubai pilot preserves canonical policy and reuses every metadata el
       }
     }
   }
+});
+
+
+test("application route matching preserves static routes, dynamic parameters and the fallback", async () => {
+  const source = await read("src/App.jsx");
+  const routes = [...source.matchAll(/\bpath\s*=\s*"([^"]+)"/g)]
+    .map(([, routePath]) => ({ path: routePath }));
+  for (const [pathname, routePath, params] of [
+    ["/", "/", {}],
+    ["/cities", "/cities", {}],
+    ["/countries", "/countries", {}],
+    ["/city/toronto", "/city/:city", { city: "toronto" }],
+    ["/time-in/athens", "/time-in/:city", { city: "athens" }],
+    ["/country/united-arab-emirates", "/country/:countrySlug", { countrySlug: "united-arab-emirates" }],
+    ["/compare/athens/dubai", "/compare/:fromCity/:toCity", { fromCity: "athens", toCity: "dubai" }],
+    ["/time-difference", "/time-difference", {}],
+    ["/meeting-planner", "/meeting-planner", {}],
+  ]) {
+    const [match] = matchRoutes(routes, pathname);
+    assert.equal(match.route.path, routePath, pathname);
+    assert.deepEqual(match.params, params, pathname);
+  }
+  for (const pathname of ["/unknown", "/city", "/compare/athens", "/city/toronto/extra"]) {
+    const [match] = matchRoutes(routes, pathname);
+    assert.equal(match.route.path, "*", pathname);
+  }
+});
+
+test("route parameters and trailing slashes preserve matching and canonical normalization", async () => {
+  const { render } = await createHarness();
+  for (const [routePath, pathname, params, canonical] of [
+    ["/city/:city", "/city/toronto", { city: "toronto" }, "/city/toronto"],
+    ["/time-in/:city", "/time-in/athens", { city: "athens" }, "/city/athens"],
+    ["/country/:countrySlug", "/country/canada", { countrySlug: "canada" }, "/country/canada"],
+    ["/compare/:fromCity/:toCity", "/compare/athens/dubai", { fromCity: "athens", toCity: "dubai" }, "/compare/athens/dubai"],
+  ]) {
+    for (const suffix of ["", "/", "///"]) {
+      const match = matchPath({ path: routePath, end: true }, pathname + suffix);
+      assert.ok(match, pathname + suffix);
+      assert.deepEqual(match.params, params);
+      assert.deepEqual(render(pathname + suffix + "?source=regression"), {
+        href: "https://www.youhora.com" + canonical,
+        robots: "index, follow",
+      });
+    }
+  }
+});
+
+test("end-anchored matching rejects missing, extra and interior empty segments", () => {
+  for (const [routePath, invalidPaths] of [
+    ["/city/:city", ["/city", "/city/", "/city//toronto", "/city/toronto/extra", "/cityscape/toronto"]],
+    ["/country/:countrySlug", ["/country", "/country/", "/country//greece", "/country/greece/extra"]],
+    ["/compare/:fromCity/:toCity", ["/compare", "/compare/athens", "/compare/athens/", "/compare//dubai", "/compare/athens/dubai/extra"]],
+  ]) {
+    for (const pathname of invalidPaths) {
+      assert.equal(matchPath({ path: routePath, end: true }, pathname), null, pathname);
+    }
+  }
+});
+
+test("invalid city, country, comparison and unmatched routes retain normalized noindex metadata", async () => {
+  const { render } = await createHarness();
+  for (const pathname of [
+    "/city/unknown-city", "/country/unknown-country", "/country/greece", "/compare/unknown-city/dubai",
+    "/compare/athens/unknown-city", "/compare/athens", "/city/toronto/extra", "/unknown-route",
+  ]) {
+    assert.deepEqual(render(pathname + "/?source=regression"), {
+      href: "https://www.youhora.com" + pathname,
+      robots: "noindex, follow",
+    }, pathname);
+  }
+});
+
+test("every sitemap URL resolves to its own indexable canonical", async () => {
+  const { render } = await createHarness();
+  const locations = [...(await read("public/sitemap.xml")).matchAll(/<loc>([^<]+)<\/loc>/g)]
+    .map(([, location]) => location);
+  assert.ok(locations.length > 0);
+  assert.equal(new Set(locations).size, locations.length);
+  for (const location of locations) {
+    const url = new URL(location);
+    assert.equal(url.origin, "https://www.youhora.com");
+    assert.equal(url.search, "");
+    assert.deepEqual(render(location), { href: location, robots: "index, follow" }, location);
+  }
+});
+
+test("bounded route and application fallback matching handle long paths with a hard timeout", { timeout: 10_000 }, async () => {
+  // A parent-process timeout can interrupt a synchronous matcher that blocks its own event loop.
+  // Keep these bounded inputs local; never send them to a running application or production.
+  const applicationRoutes = [...(await read("src/App.jsx")).matchAll(/\bpath\s*=\s*"([^"]+)"/g)]
+    .map(([, routePath]) => ({ path: routePath }));
+  assert.ok(applicationRoutes.some((route) => route.path === "*"), "Application fallback is present");
+  const script = `
+    import assert from "node:assert/strict";
+    import { matchPath, matchRoutes } from "react-router-dom";
+    const routes = [{ path: "/city/:city" }, { path: "/compare/:fromCity/:toCity" }];
+    const longSegment = "a".repeat(16_384);
+    for (const pathname of ["/city/" + longSegment + "/extra", "/compare/athens/" + longSegment + "/extra"]) {
+      assert.equal(matchRoutes(routes, pathname), null);
+      for (const route of routes) assert.equal(matchPath({ ...route, end: true }, pathname), null);
+    }
+    for (const [pathname, params] of [
+      ["/city/toronto", { city: "toronto" }],
+      ["/compare/athens/dubai", { fromCity: "athens", toCity: "dubai" }],
+    ]) {
+      const [match] = matchRoutes(routes, pathname + "/".repeat(16_384));
+      assert.deepEqual(match.params, params);
+      assert.deepEqual(matchPath({ path: match.route.path, end: true }, pathname + "/".repeat(16_384)).params, params);
+    }
+    const applicationRoutes = ${JSON.stringify(applicationRoutes)};
+    const fallbackRoute = applicationRoutes.find((route) => route.path === "*");
+    // Interior slashes followed by a non-slash must reach the application's splat matcher.
+    const fallbackPathname = "/unknown/" + "/".repeat(131_072) + "x";
+    const [fallbackMatch] = matchRoutes(applicationRoutes, fallbackPathname);
+    assert.equal(fallbackMatch.route.path, "*");
+    assert.equal(fallbackMatch.params["*"], fallbackPathname.slice(1));
+    const directFallbackMatch = matchPath({ ...fallbackRoute, end: true }, fallbackPathname);
+    assert.ok(directFallbackMatch);
+    assert.equal(directFallbackMatch.params["*"], fallbackPathname.slice(1));
+    process.stdout.write("bounded matching passed");
+  `;
+  assert.equal(execFileSync(process.execPath, ["--max-old-space-size=128", "--input-type=module", "--eval", script], {
+    cwd: root,
+    encoding: "utf8",
+    timeout: 5_000,
+    killSignal: "SIGKILL",
+    maxBuffer: 1024 * 1024,
+  }), "bounded matching passed");
 });
