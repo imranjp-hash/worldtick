@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
+import React from "react";
 import { transformWithOxc } from "vite";
 import { cities } from "../src/data/cities.js";
 import * as dateTime from "../src/utils/dateTime.js";
@@ -92,6 +93,7 @@ function pageHarness(analytics, calculate = dateTime.getTimeDifferenceMinutes, i
     ...calendarEvent,
     ...ics,
     React: { Fragment: "Fragment" },
+    Component: React.Component, RangeError,
     URLSearchParams,
     navigator,
     Date: PageDate,
@@ -184,7 +186,7 @@ function pageHarness(analytics, calculate = dateTime.getTimeDifferenceMinutes, i
       assert.ok(++passes < 25, "render must settle");
       renderAgain = false;
       index = 0;
-      tree = context.TimeDifferencePage();
+      tree = context.TimeDifferenceCalculator();
     } while (renderAgain);
     for (const [slot, effect] of pendingEffects) {
       effects.get(slot)?.cleanup?.();
@@ -1902,4 +1904,322 @@ test("analytics load or dispatch failures and development preserve successful co
     page.advance(2000);
     assert.equal(page.copyLabel(), "Copy comparison link");
   }
+});
+
+// Reuse the existing React test host pattern without adding a DOM dependency.
+function memoryDom() {
+  const descendants = (node) => node.childNodes.flatMap((child) => [child, ...descendants(child)]);
+  class HostNode {
+    constructor(nodeType, nodeName, ownerDocument) {
+      Object.assign(this, { nodeType, nodeName, ownerDocument, parentNode: null, childNodes: [],
+        tagName: nodeType === 1 ? nodeName : undefined, namespaceURI: "http://www.w3.org/1999/xhtml",
+        attributes: new Map(), style: { setProperty() {}, removeProperty() {} }, value: "", checked: false });
+      this.text = "";
+    }
+    get firstChild() { return this.childNodes[0] ?? null; }
+    get nextSibling() { return this.parentNode?.childNodes[this.parentNode.childNodes.indexOf(this) + 1] ?? null; }
+    get options() { return descendants(this).filter((node) => node.nodeName === "OPTION"); }
+    get textContent() { return this.nodeType === 3 ? this.nodeValue : this.text + this.childNodes.map((node) => node.textContent).join(""); }
+    set textContent(value) {
+      this.text = String(value);
+      this.childNodes.forEach((node) => { node.parentNode = null; }); this.childNodes = [];
+      if (this.nodeType === 3) this.nodeValue = this.text;
+    }
+    appendChild(node) {
+      node.parentNode?.removeChild(node); node.parentNode = this; this.childNodes.push(node); return node;
+    }
+    insertBefore(node, before) {
+      node.parentNode?.removeChild(node); node.parentNode = this;
+      const index = this.childNodes.indexOf(before);
+      this.childNodes.splice(index < 0 ? this.childNodes.length : index, 0, node); return node;
+    }
+    removeChild(node) { this.childNodes.splice(this.childNodes.indexOf(node), 1); node.parentNode = null; return node; }
+    setAttribute(name, value) { this.attributes.set(name, String(value)); }
+    getAttribute(name) { return this.attributes.get(name) ?? null; }
+    removeAttribute(name) { this.attributes.delete(name); }
+    addEventListener() {}
+    removeEventListener() {}
+    getRootNode() { let node = this; while (node.parentNode) node = node.parentNode; return node; }
+    querySelectorAll() { return []; }
+    focus() { this.ownerDocument.activeElement = this; }
+  }
+  const document = new HostNode(9, "#document", null);
+  document.createElement = (name) => new HostNode(1, name.toUpperCase(), document);
+  document.createElementNS = (namespace, name) => Object.assign(document.createElement(name), { namespaceURI: namespace });
+  document.createTextNode = (text) => Object.assign(new HostNode(3, "#text", document), { nodeValue: String(text) });
+  document.documentElement = document.createElement("html"); document.appendChild(document.documentElement);
+  document.body = document.createElement("body"); document.documentElement.appendChild(document.body);
+  document.activeElement = document.body;
+  const intervals = new Map(); let nextInterval = 0;
+  const timers = new Map(); let nextTimer = 0;
+  const window = { document, HTMLIFrameElement: class {},
+    setTimeout(callback) { timers.set(++nextTimer, callback); return nextTimer; },
+    clearTimeout(id) { timers.delete(id); },
+    setInterval(callback) { intervals.set(++nextInterval, callback); return nextInterval; },
+    clearInterval(id) { intervals.delete(id); } };
+  document.defaultView = window;
+  return { document, window, intervals, timers };
+}
+
+
+// Production React, boundary lifecycle, StrictMode, effects and MemoryRouter;
+// the host supplies DOM operations, with callbacks invoked inside act().
+async function calculatorReactHarness(t, initial = "/time-difference?from=toronto&to=london", options = {}) {
+  const dom = memoryDom();
+  const globalKeys = ["document", "window", "IS_REACT_ACT_ENVIRONMENT"];
+  const originals = globalKeys.map((key) => Object.getOwnPropertyDescriptor(globalThis, key));
+  Object.assign(globalThis, { document: dom.document, window: dom.window, IS_REACT_ACT_ENVIRONMENT: true });
+  let root;
+  t.after(async () => {
+    if (root) await React.act(async () => root.unmount());
+    globalKeys.forEach((key, index) => {
+      if (originals[index]) Object.defineProperty(globalThis, key, originals[index]);
+      else delete globalThis[key];
+    });
+  });
+  const { createRoot } = await import("react-dom/client");
+  const router = await import("react-router-dom");
+  const inputs = new Map(), buttons = new Map();
+  const writes = [], downloads = [], events = [], caught = [];
+  const now = new Date("2026-09-07T12:00:00Z");
+  const createElement = (type, props, ...children) => {
+    if (props?.id) inputs.set(props.id, props);
+    if (type === "button") {
+      const label = children.flat(Infinity).filter((child) => typeof child === "string").join("");
+      buttons.set(label, props);
+      if (props?.className) buttons.set(props.className, props);
+    }
+    return React.createElement(type, props, ...children);
+  };
+  const context = vm.createContext({
+    React, ...React, ...router, ...dateTime, ...calendarEvent, ...ics, ...timeComparisonUrl,
+    createElement, cities, RangeError, Date, URLSearchParams,
+    window: dom.window,
+    navigator: { clipboard: { writeText: async (url) => { writes.push(url); } } },
+    siteConfig: { publicSiteName: "Test" }, getSiteUrl: (path) => `https://example.test${path}`,
+    StructuredData: () => null, useNow: () => now,
+    getCurrentEpochMilliseconds: () => now.getTime(),
+    downloadIcsFile: (payload) => downloads.push(payload),
+    trackTimeComparisonCompleted: (params) => events.push(params),
+    trackComparisonLinkCopied: () => {},
+    ...options,
+  });
+  vm.runInContext(withoutImports(pageCode).replace("export default function", "function"), context);
+  const Page = vm.runInContext("TimeDifferencePage", context);
+  let location, navigate;
+  function Probe() {
+    const value = router.useLocation();
+    const action = router.useNavigate();
+    React.useLayoutEffect(() => { location = value; navigate = action; }, [value, action]);
+    return null;
+  }
+  const host = dom.document.createElement("div"); dom.document.body.appendChild(host);
+  root = createRoot(host, { onCaughtError: (error) => caught.push(error) });
+  const app = () => React.createElement(React.StrictMode, null,
+    React.createElement(router.MemoryRouter, { initialEntries: [initial] },
+      React.createElement("p", null, "Application shell"), React.createElement(Probe), React.createElement(Page)));
+  await React.act(async () => root.render(app()));
+  const nodes = (node = host) => [node, ...node.childNodes.flatMap((child) => nodes(child))];
+  return {
+    writes, downloads, events, caught,
+    text: () => host.textContent,
+    focusedText: () => dom.document.activeElement.textContent,
+    location: () => location,
+    input: (id) => inputs.get(id),
+    button: (label) => buttons.get(label),
+    element: (id) => nodes().find((node) => node.getAttribute?.("id") === id),
+    visibleButtons: () => nodes().filter((node) => node.nodeName === "BUTTON").map((node) => node.textContent),
+    async change(id, value) { await React.act(async () => inputs.get(id).onChange({ target: { value } })); },
+    async click(label) { await React.act(async () => { await buttons.get(label).onClick(); }); },
+    async invoke(handler) { await React.act(async () => { await handler(); }); },
+    async go(destination) { await React.act(async () => { await navigate(destination); }); },
+    async render() { await React.act(async () => root.render(app())); },
+  };
+}
+
+const copyControl = "time-difference-copy-button";
+const calendarControl = "time-difference-calendar-button";
+
+test("real React ordinary field clearing keeps inputs usable, blocks stale actions and recovers", async (t) => {
+  const page = await calculatorReactHarness(t);
+  await page.click("Specific date & time");
+  await page.change("specific-date", "2027-01-15");
+  await page.change("specific-time", "09:00");
+  assert.match(page.text(), /London is ahead of Toronto at this time/);
+  const retainedCopy = page.button(copyControl).onClick;
+  const retainedCalendar = page.button(calendarControl).onClick;
+  for (const [id, repaired] of [["specific-date", "2027-01-15"], ["specific-time", "10:00"]]) {
+    await page.change(id, "");
+    assert.equal(page.input(id).value, "");
+    assert.ok(page.element(id), "the editable input remains mounted");
+    assert.match(page.text(), /incomplete/);
+    assert.equal(page.input(id)["aria-describedby"], "specific-time-error");
+    assert.equal(page.element("specific-time-error").getAttribute("role"), "alert");
+    assert.equal(page.button(copyControl).disabled, true);
+    assert.equal(page.button(calendarControl).disabled, true);
+    await page.click(copyControl); await page.click(calendarControl);
+    await page.invoke(retainedCopy); await page.invoke(retainedCalendar);
+    assert.equal(page.writes.length, 0); assert.equal(page.downloads.length, 0);
+    await page.change(id, repaired);
+    assert.doesNotMatch(page.text(), /incomplete/);
+    assert.match(page.text(), /London is ahead of Toronto at this time/);
+    assert.equal(page.button(copyControl).disabled, false);
+    assert.equal(page.button(calendarControl).disabled, false);
+  }
+  await page.click(copyControl); await page.click(calendarControl);
+  assert.match(page.writes[0], /date=2027-01-15&time=10%3A00/);
+  assert.match(page.downloads[0].ics, /DTSTART:20270115T150000Z/);
+  assert.equal(page.events.length, 0); assert.equal(page.caught.length, 0);
+});
+
+test("real React invalid calendar and clock input has associated feedback and valid repair restores results", async (t) => {
+  const page = await calculatorReactHarness(t, "/time-difference?from=toronto&to=london&mode=specific&date=2027-01-15&time=09%3A00");
+  for (const [id, invalid, valid, message] of [
+    ["specific-date", "2027-02-30", "2028-02-29", /valid calendar date/],
+    ["specific-time", "25:00", "09:30", /valid local time/],
+  ]) {
+    await page.change(id, invalid);
+    assert.equal(page.input(id)["aria-invalid"], true);
+    assert.equal(page.input(id)["aria-describedby"], "specific-time-error");
+    assert.equal(page.element("specific-time-error").getAttribute("role"), "alert");
+    assert.match(page.text(), message);
+    assert.equal(page.button(copyControl).disabled, true);
+    assert.equal(page.button(calendarControl).disabled, true);
+    await page.click(copyControl); await page.click(calendarControl);
+    assert.equal(page.writes.length, 0); assert.equal(page.downloads.length, 0);
+    await page.change(id, valid);
+    assert.equal(page.input(id)["aria-invalid"], undefined);
+    assert.equal(page.button(copyControl).disabled, false);
+    assert.match(page.text(), /London is ahead of Toronto at this time/);
+  }
+  assert.equal(page.caught.length, 0);
+});
+
+test("ordinary historical and future dates remain convertible without input range restrictions", () => {
+  const page = pageHarness(analyticsHarness());
+  page.setMode("specific");
+  for (const date of ["1900-01-15", "2100-01-15"]) {
+    page.setInput("date", date); page.setInput("time", "09:00");
+    assert.equal(page.input("date").props.min, undefined);
+    assert.equal(page.input("date").props.max, undefined);
+    assert.equal(page.copyButton().props.disabled, false);
+    assert.match(page.text(), /at this time/);
+    assert.ok(page.text().includes(date.slice(0, 4)));
+  }
+});
+
+test("real React simulated unsupported conversion retains editing and recovers on correction", async (t) => {
+  let unavailable = false;
+  const page = await calculatorReactHarness(t, "/time-difference?from=toronto&to=london&mode=specific&date=2027-01-15&time=09%3A00", {
+    convertLocalDateTime(input) {
+      if (unavailable) throw new RangeError("simulated engine availability failure");
+      return dateTime.convertLocalDateTime(input);
+    },
+  });
+  const oldCopy = page.button(copyControl).onClick;
+  const oldExport = page.button(calendarControl).onClick;
+  unavailable = true;
+  await page.change("specific-time", "10:00");
+  assert.ok(page.element("specific-date")); assert.ok(page.element("specific-time"));
+  assert.match(page.text(), /conversion is unavailable.*different date, time, or city/);
+  assert.equal(page.element("specific-time-error").getAttribute("role"), "alert");
+  assert.equal(page.button(copyControl).disabled, true);
+  assert.equal(page.button(calendarControl).disabled, true);
+  await page.click(copyControl); await page.click(calendarControl);
+  await page.invoke(oldCopy); await page.invoke(oldExport);
+  assert.equal(page.writes.length, 0); assert.equal(page.downloads.length, 0);
+  unavailable = false;
+  await page.change("specific-time", "10:30");
+  assert.match(page.text(), /London is ahead of Toronto at this time/);
+  assert.equal(page.button(copyControl).disabled, false);
+  await page.click(copyControl); await page.click(calendarControl);
+  assert.equal(page.writes.length, 1); assert.equal(page.downloads.length, 1);
+  assert.equal(page.caught.length, 0);
+});
+
+test("real React unexpected rendering errors are contained, clear stale actions and allow retry", async (t) => {
+  let fail = false;
+  const page = await calculatorReactHarness(t, "/time-difference?from=toronto&to=london&mode=specific&date=2027-01-15&time=09%3A00", {
+    formatTimeInZone(...args) {
+      if (fail) throw new Error("simulated presentation error");
+      return dateTime.formatTimeInZone(...args);
+    },
+  });
+  await page.click(copyControl);
+  const writesBefore = page.writes.length;
+  const retainedCopy = page.button(copyControl).onClick;
+  const retainedCalendar = page.button(calendarControl).onClick;
+  fail = true;
+  await page.render();
+  assert.match(page.text(), /Application shell.*Calculator temporarily unavailable/);
+  assert.equal(page.visibleButtons().includes("Copy comparison link"), false);
+  assert.equal(page.visibleButtons().includes("Download calendar event (.ics)"), false);
+  assert.ok(page.caught.length > 0);
+  assert.equal(page.focusedText(), "Try calculator again");
+  await page.invoke(retainedCopy); await page.invoke(retainedCalendar);
+  assert.equal(page.writes.length, writesBefore); assert.equal(page.downloads.length, 0);
+  await page.click("Try calculator again");
+  assert.match(page.text(), /Calculator temporarily unavailable/);
+  fail = false;
+  const locationBefore = page.location();
+  await page.click("Try calculator again");
+  assert.match(page.text(), /London is ahead of Toronto at this time/);
+  assert.equal(page.location(), locationBefore);
+  await page.click(copyControl); await page.click(calendarControl);
+  assert.equal(page.writes.length, writesBefore + 1); assert.equal(page.downloads.length, 1);
+});
+
+test("real React unsupported rendering can recover to current time with URL extras and history preserved", async (t) => {
+  let unavailable = true;
+  const page = await calculatorReactHarness(t,
+    "/time-difference?from=toronto&to=london&mode=specific&date=2027-01-15&time=09%3A00&utm_source=test#calculator", {
+      getTimeZoneDisplay(zone, instant) {
+        if (unavailable && instant.getUTCFullYear() === 2027) throw new RangeError("simulated display unavailable");
+        return dateTime.getTimeZoneDisplay(zone, instant);
+      },
+    });
+  assert.match(page.text(), /Calculator temporarily unavailable/);
+  await page.click("Use current time");
+  assert.match(page.text(), /London is ahead of Toronto/);
+  assert.equal(page.location().search, "?from=toronto&to=london&utm_source=test");
+  assert.equal(page.location().hash, "#calculator");
+  assert.equal(page.button(copyControl).disabled, undefined);
+  unavailable = false;
+  await page.go("/time-difference?from=toronto&to=london&mode=specific&date=2027-02-15&time=10%3A00");
+  assert.match(page.text(), /London is ahead of Toronto at this time/);
+  await page.go(-1);
+  assert.equal(page.element("specific-date"), undefined);
+  assert.equal(page.location().search, "?from=toronto&to=london&utm_source=test");
+  await page.go(1);
+  assert.equal(page.element("specific-date").value, "2027-02-15");
+});
+
+test("real React history navigation leaves a failed visit and restores an ordinary comparison", async (t) => {
+  const page = await calculatorReactHarness(t, "/time-difference?from=toronto&to=london", {
+    convertLocalDateTime(input) {
+      throw new Error("simulated unexpected conversion error");
+    },
+  });
+  await page.go("/time-difference?from=toronto&to=london&mode=specific&date=2027-01-15&time=09%3A00");
+  assert.match(page.text(), /Calculator temporarily unavailable/);
+  await page.go(-1);
+  assert.doesNotMatch(page.text(), /Calculator temporarily unavailable/);
+  assert.match(page.text(), /London is ahead of Toronto/);
+  assert.equal(page.events.length, 0);
+});
+
+
+test("real React non-finite calculation is contained and retry restores current results", async (t) => {
+  let fail = true;
+  const page = await calculatorReactHarness(t, "/time-difference?from=toronto&to=london", {
+    getTimeDifferenceMinutes(...args) {
+      return fail ? NaN : dateTime.getTimeDifferenceMinutes(...args);
+    },
+  });
+  assert.match(page.text(), /Application shell.*Calculator temporarily unavailable/);
+  assert.doesNotMatch(page.text(), /NaNh/);
+  fail = false;
+  await page.click("Try calculator again");
+  assert.match(page.text(), /London is ahead of Toronto/);
+  assert.equal(page.button(copyControl).disabled, undefined);
 });

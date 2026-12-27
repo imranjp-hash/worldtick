@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Component, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { cities } from "../data/cities";
 import StructuredData from "../components/StructuredData";
@@ -65,12 +65,77 @@ function contextBoundOccurrence(value, sourceTimeZone, date, time) {
     : null;
 }
 
+// Keep engine range/availability failures editable; unexpected errors reach the boundary.
+function classifyCalculatorInput(input) {
+  try {
+    return convertLocalDateTime(input);
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    return {
+      status: "invalid",
+      error: {
+        field: "input",
+        code: "UNSUPPORTED_CONVERSION",
+        message: "This conversion is unavailable. Choose a different date, time, or city, or use Current time.",
+      },
+    };
+  }
+}
+
+class CalculatorErrorBoundary extends Component {
+  constructor(props) {
+    super(props);
+    this.state = { failed: false, visit: props.visit };
+  }
+
+  static getDerivedStateFromProps(props, state) {
+    return props.visit !== state.visit ? { failed: false, visit: props.visit } : null;
+  }
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <section className="time-difference-page" aria-labelledby="calculator-recovery-heading"
+        style={{ padding: "80px 22px", color: "white", background: "#071120", minHeight: "100vh" }}>
+        <h1 id="calculator-recovery-heading">Calculator temporarily unavailable</h1>
+        <p role="alert">We could not display this comparison. Try again, or use current time to start a new comparison.</p>
+        <button type="button" autoFocus onClick={() => this.setState({ failed: false })}>Try calculator again</button>
+        <button type="button" onClick={this.props.onReset}>Use current time</button>
+      </section>
+    );
+  }
+}
+
 export default function TimeDifferencePage() {
+  const location = useLocation();
+  const navigate = useNavigate();
+  function resetCalculator() {
+    const params = new URLSearchParams(location.search);
+    const fromCity = cities.find((city) => city.slug === params.get("from")) ?? cities[0];
+    const toCity = cities.find((city) => city.slug === params.get("to")) ?? cities[1];
+    navigate({
+      pathname: location.pathname,
+      search: buildInteractiveComparisonSearch(location.search, { mode: "current", fromCity, toCity }),
+      hash: location.hash,
+    }, { replace: true, state: location.state });
+  }
+  return (
+    <CalculatorErrorBoundary visit={location} onReset={resetCalculator}>
+      <TimeDifferenceCalculator />
+    </CalculatorErrorBoundary>
+  );
+}
+
+function TimeDifferenceCalculator() {
   const location = useLocation();
   const navigate = useNavigate();
   const classificationSearch = getTimeComparisonClassificationSearch(location.search);
   const classifiedConversion = useMemo(
-    () => classifyTimeComparisonSearch(classificationSearch, convertLocalDateTime),
+    () => classifyTimeComparisonSearch(classificationSearch, classifyCalculatorInput),
     [classificationSearch],
   );
   const resolvedState = useMemo(
@@ -112,7 +177,7 @@ export default function TimeDifferencePage() {
   }
 
   useLayoutEffect(() => {
-    const scope = { active: true };
+    const scope = { active: true, identity: copyIdentity };
     copyScope.current = scope;
     return () => {
       scope.active = false;
@@ -122,7 +187,7 @@ export default function TimeDifferencePage() {
 
   async function handleCopyComparisonLink() {
     const scope = copyScope.current;
-    if (!comparisonUrl || copyPending.current || !scope?.active) return;
+    if (!comparisonUrl || copyPending.current || !scope?.active || scope.identity !== copyIdentity) return;
 
     copyPending.current = true;
     window.clearTimeout(copyResetTimer.current);
@@ -348,6 +413,7 @@ export default function TimeDifferencePage() {
   };
 
   const differenceMinutes = getTimeDifferenceMinutes(fromCity.timezone, toCity.timezone, now);
+  if (!Number.isFinite(differenceMinutes)) throw new RangeError("Comparison unavailable");
   const { hours, minutes } = splitTimeDifference(differenceMinutes);
   const direction = differenceMinutes > 0
     ? `${toCity.name} is ahead of ${fromCity.name}`
@@ -403,6 +469,9 @@ export default function TimeDifferencePage() {
   const specificDifference = selectedInstant
     ? getTimeDifferenceMinutes(fromCity.timezone, toCity.timezone, selectedInstant)
     : null;
+  if (specificDifference !== null && !Number.isFinite(specificDifference)) {
+    throw new RangeError("Comparison unavailable");
+  }
   const specificDifferenceParts = specificDifference === null
     ? null
     : splitTimeDifference(specificDifference);
@@ -441,6 +510,7 @@ export default function TimeDifferencePage() {
       occurrence: resolvedState.occurrence,
       comparisonUrl,
     };
+    return () => { calendarExportSnapshot.current = null; };
   }, [
     comparisonUrl,
     fromCity,
@@ -592,7 +662,7 @@ export default function TimeDifferencePage() {
                   type="date"
                   value={date}
                   aria-invalid={invalidField === "date" || undefined}
-                  aria-describedby={invalidField === "date" ? inputErrorId : undefined}
+                  aria-describedby={(invalidField === "date" || invalidField === "input" || !date) ? inputErrorId : undefined}
                   onChange={(event) => handleSpecificFieldChange("date", event.target.value)}
                 />
               </div>
@@ -603,7 +673,7 @@ export default function TimeDifferencePage() {
                   type="time"
                   value={time}
                   aria-invalid={(invalidField === "time" || hasNonexistentTime) || undefined}
-                  aria-describedby={(invalidField === "time" || hasNonexistentTime) ? inputErrorId : undefined}
+                  aria-describedby={(invalidField === "time" || invalidField === "input" || hasNonexistentTime || !time) ? inputErrorId : undefined}
                   onChange={(event) => handleSpecificFieldChange("time", event.target.value)}
                 />
               </div>
@@ -622,13 +692,15 @@ export default function TimeDifferencePage() {
                   ? "Choose a valid calendar date."
                   : invalidField === "time"
                   ? "Choose a valid local time."
+                  : specificConversion.error.code === "UNSUPPORTED_CONVERSION"
+                  ? specificConversion.error.message
                   : "This conversion could not be completed. Check the selected values."}
               </p>
             )}
             {hasSharedStateError && specificConversion?.status !== "invalid" && (
               <p id={inputErrorId} className="specific-date-time-error" role="alert">
                 {resolvedState.issue === "INCOMPLETE"
-                  ? "This shared comparison is incomplete. Choose both a date and local time."
+                  ? "This comparison is incomplete. Choose both a date and local time."
                   : resolvedState.issue === "INAPPLICABLE_OCCURRENCE"
                   ? "This shared link specifies an occurrence for a local time that happens only once."
                   : resolvedState.issue === "INVALID_OCCURRENCE"
