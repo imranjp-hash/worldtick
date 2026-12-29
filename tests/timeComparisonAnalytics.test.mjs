@@ -2024,6 +2024,7 @@ async function calculatorReactHarness(t, initial = "/time-difference?from=toront
     writes, downloads, events, caught,
     text: () => host.textContent,
     focusedText: () => dom.document.activeElement.textContent,
+    focusedId: () => dom.document.activeElement.getAttribute("id"),
     location: () => location,
     input: (id) => inputs.get(id),
     button: (label) => buttons.get(label),
@@ -2031,8 +2032,9 @@ async function calculatorReactHarness(t, initial = "/time-difference?from=toront
     visibleButtons: () => nodes().filter((node) => node.nodeName === "BUTTON").map((node) => node.textContent),
     async change(id, value) { await React.act(async () => inputs.get(id).onChange({ target: { value } })); },
     async click(label) { await React.act(async () => { await buttons.get(label).onClick(); }); },
+    async submit(id) { await React.act(async () => inputs.get(id).onSubmit({ preventDefault() {} })); },
     async invoke(handler) { await React.act(async () => { await handler(); }); },
-    async go(destination) { await React.act(async () => { await navigate(destination); }); },
+    async go(destination, navigationOptions) { await React.act(async () => { await navigate(destination, navigationOptions); }); },
     async render() { await React.act(async () => root.render(app())); },
   };
 }
@@ -2222,4 +2224,327 @@ test("real React non-finite calculation is contained and retry restores current 
   await page.click("Try calculator again");
   assert.match(page.text(), /London is ahead of Toronto/);
   assert.equal(page.button(copyControl).disabled, undefined);
+});
+
+test("real React persistent conversion failure can be edited without conversion and repaired in the same history entry", async (t) => {
+  let conversions = 0;
+  const initial = "/time-difference?from=toronto&to=london&mode=specific&date=2027-01-14&time=09%3A00";
+  const page = await calculatorReactHarness(t, initial, {
+    convertLocalDateTime(input) {
+      conversions++;
+      if (input.date === "2027-01-15") throw new Error("simulated persistent conversion failure");
+      return dateTime.convertLocalDateTime(input);
+    },
+  });
+  const oldCopy = page.button(copyControl).onClick;
+  const oldExport = page.button(calendarControl).onClick;
+  await page.go({ pathname: "/time-difference",
+    search: "?from=toronto&to=london&mode=specific&date=2027-01-15&time=09%3A00&utm_source=test&extra=one&extra=two",
+    hash: "#calculator" }, { state: { origin: "owner-preview" } });
+  assert.match(page.text(), /Application shell.*Calculator temporarily unavailable/);
+  await page.click("Try calculator again");
+  assert.match(page.text(), /Calculator temporarily unavailable/);
+  const failedVisit = page.location();
+  const attempts = conversions;
+  await page.click("Edit comparison details");
+  assert.equal(page.focusedId(), "recovery-date");
+  assert.equal(page.button("Edit comparison details")["aria-expanded"], true);
+  assert.equal(page.element("calculator-recovery-editor").getAttribute("aria-labelledby"), "calculator-recovery-editor-heading");
+  assert.equal(page.input("recovery-date")["aria-describedby"], "calculator-recovery-help");
+  assert.equal(page.input("recovery-from-city").value, "toronto");
+  assert.equal(page.input("recovery-to-city").value, "london");
+  assert.equal(page.input("recovery-date").value, "2027-01-15");
+  assert.equal(page.input("recovery-time").value, "09:00");
+  assert.equal(page.visibleButtons().includes("Copy comparison link"), false);
+  assert.equal(page.visibleButtons().includes("Download calendar event (.ics)"), false);
+  await page.invoke(oldCopy); await page.invoke(oldExport);
+  assert.equal(page.writes.length, 0); assert.equal(page.downloads.length, 0);
+  await page.change("recovery-date", "2027-01-16");
+  await page.change("recovery-time", "10:30");
+  assert.equal(page.location(), failedVisit, "opening and editing do not navigate");
+  assert.equal(conversions, attempts, "the editor never calls the failing converter");
+  await page.submit("calculator-recovery-editor");
+  assert.match(page.text(), /London is ahead of Toronto at this time/);
+  assert.equal(page.input("specific-date").value, "2027-01-16");
+  assert.equal(page.input("specific-time").value, "10:30");
+  assert.equal(page.location().hash, "#calculator");
+  assert.equal(page.location().search, "?from=toronto&to=london&mode=specific&date=2027-01-16&time=10%3A30&utm_source=test&extra=one&extra=two");
+  assert.deepEqual(page.location().state, { origin: "owner-preview" });
+  await page.invoke(oldCopy); await page.invoke(oldExport);
+  assert.equal(page.writes.length, 0); assert.equal(page.downloads.length, 0);
+  await page.click(copyControl); await page.click(calendarControl);
+  assert.match(page.writes[0], /date=2027-01-16&time=10%3A30$/);
+  assert.match(page.downloads[0].ics, /DTSTART:20270116T153000Z/);
+  await page.go(-1);
+  assert.equal(page.location().search, initial.slice(initial.indexOf("?")));
+  assert.doesNotMatch(page.text(), /Calculator temporarily unavailable/);
+  await page.go(1);
+  assert.equal(page.input("specific-date").value, "2027-01-16");
+  assert.equal(page.events.length, 0);
+});
+
+test("real React persistent rendering failure retains raw inputs and recovers through a time correction", async (t) => {
+  let presentations = 0;
+  const page = await calculatorReactHarness(t, "/time-difference?from=toronto&to=london&mode=specific&date=2027-01-15&time=09%3A00", {
+    getTimeZoneDisplay(zone, instant) {
+      presentations++;
+      if (instant.toISOString() === "2027-01-15T15:00:00.000Z") throw new Error("simulated persistent presentation failure");
+      return dateTime.getTimeZoneDisplay(zone, instant);
+    },
+  });
+  const oldCopy = page.button(copyControl).onClick;
+  const oldExport = page.button(calendarControl).onClick;
+  await page.change("specific-time", "10:00");
+  assert.match(page.text(), /Application shell.*Calculator temporarily unavailable/);
+  await page.click("Try calculator again");
+  assert.match(page.text(), /Calculator temporarily unavailable/);
+  const attempts = presentations;
+  await page.click("Edit comparison details");
+  assert.equal(page.input("recovery-date").value, "2027-01-15");
+  assert.equal(page.input("recovery-time").value, "10:00");
+  await page.change("recovery-time", "11:00");
+  assert.equal(presentations, attempts, "editing is independent of presentation helpers");
+  await page.invoke(oldCopy); await page.invoke(oldExport);
+  assert.equal(page.writes.length, 0); assert.equal(page.downloads.length, 0);
+  await page.submit("calculator-recovery-editor");
+  assert.match(page.text(), /London is ahead of Toronto at this time/);
+  assert.equal(page.input("specific-time").value, "11:00");
+  assert.equal(page.input("time-difference-from-city").value, "toronto");
+  assert.equal(page.input("time-difference-to-city").value, "london");
+  await page.invoke(oldCopy); await page.invoke(oldExport);
+  assert.equal(page.writes.length, 0); assert.equal(page.downloads.length, 0);
+  await page.click(copyControl); await page.click(calendarControl);
+  assert.match(page.writes[0], /time=11%3A00$/);
+  assert.match(page.downloads[0].ics, /DTSTART:20270115T160000Z/);
+});
+
+test("real React repeated failed recovery submissions retain edited values and current-time recovery", async (t) => {
+  const page = await calculatorReactHarness(t, "/time-difference?from=toronto&to=london&mode=specific&date=2027-01-15&time=09%3A00&utm_source=test#calculator", {
+    convertLocalDateTime() { throw new Error("simulated persistent engine outage"); },
+  });
+  await page.click("Edit comparison details");
+  await page.change("recovery-date", "2027-01-16");
+  await page.change("recovery-time", "10:30");
+  await page.change("recovery-to-city", "tokyo");
+  await page.submit("calculator-recovery-editor");
+  assert.match(page.text(), /Application shell.*Calculator temporarily unavailable/);
+  await page.click("Edit comparison details");
+  assert.equal(page.input("recovery-date").value, "2027-01-16");
+  assert.equal(page.input("recovery-time").value, "10:30");
+  assert.equal(page.input("recovery-from-city").value, "toronto");
+  assert.equal(page.input("recovery-to-city").value, "tokyo");
+  assert.equal(page.visibleButtons().includes("Copy comparison link"), false);
+  assert.equal(page.visibleButtons().includes("Download calendar event (.ics)"), false);
+  await page.click("Use current time");
+  assert.doesNotMatch(page.text(), /Calculator temporarily unavailable/);
+  assert.equal(page.location().search, "?from=toronto&to=tokyo&utm_source=test");
+  assert.equal(page.location().hash, "#calculator");
+  assert.match(page.text(), /Tokyo is ahead of Toronto/);
+});
+
+test("real React recovery keeps rejected wall fields visible with associated feedback and focus until repaired", async (t) => {
+  const page = await calculatorReactHarness(t, "/time-difference?from=toronto&to=london&mode=specific&date=unusable-date&time=25%3A00", {
+    convertLocalDateTime(input) {
+      if (input.date === "unusable-date") throw new Error("simulated input-specific failure");
+      return dateTime.convertLocalDateTime(input);
+    },
+  });
+  await page.click("Edit comparison details");
+  assert.equal(page.input("recovery-date").type, "text");
+  assert.equal(page.input("recovery-date").value, "unusable-date");
+  assert.equal(page.input("recovery-time").value, "25:00");
+  const failedVisit = page.location();
+  const editor = page.element("calculator-recovery-editor");
+  await page.change("recovery-date", "2027-02-30");
+  await page.submit("calculator-recovery-editor");
+  assert.match(page.text(), /valid calendar date/);
+  // Correct the former assertion: recovery must not transfer rejected strings
+  // into native date/time inputs, which sanitize them to empty visible values.
+  assert.equal(page.element("calculator-recovery-editor"), editor);
+  assert.equal(page.location(), failedVisit);
+  assert.equal(page.element("specific-date"), undefined);
+  assert.equal(page.element("recovery-date").type, "text");
+  assert.equal(page.element("recovery-date").value, "2027-02-30");
+  assert.equal(page.element("recovery-time").value, "25:00");
+  assert.equal(page.focusedId(), "recovery-date");
+  for (const field of ["date", "time"]) {
+    assert.equal(page.input(`recovery-${field}`)["aria-invalid"], true);
+    assert.equal(page.input(`recovery-${field}`)["aria-describedby"], `calculator-recovery-help recovery-${field}-error`);
+    assert.equal(page.element(`recovery-${field}-error`).getAttribute("role"), "alert");
+  }
+  assert.equal(page.visibleButtons().includes("Copy comparison link"), false);
+  assert.equal(page.visibleButtons().includes("Download calendar event (.ics)"), false);
+  await page.change("recovery-date", "2028-02-29");
+  assert.equal(page.input("recovery-date")["aria-invalid"], undefined);
+  assert.equal(page.element("recovery-date-error"), undefined);
+  await page.submit("calculator-recovery-editor");
+  assert.match(page.text(), /valid local time/);
+  assert.equal(page.focusedId(), "recovery-time");
+  assert.equal(page.element("recovery-date").value, "2028-02-29");
+  assert.equal(page.element("recovery-time").value, "25:00");
+  await page.change("recovery-time", "09:30");
+  assert.equal(page.input("recovery-time")["aria-invalid"], undefined);
+  await page.submit("calculator-recovery-editor");
+  assert.equal(page.element("calculator-recovery-editor"), undefined);
+  assert.equal(page.element("specific-date").value, "2028-02-29");
+  assert.equal(page.element("specific-time").value, "09:30");
+  assert.match(page.text(), /London is ahead of Toronto at this time/);
+  assert.equal(page.button(copyControl).disabled, false);
+});
+
+test("real React invalid recovery drafts never convert or navigate and repeated submissions refocus the affected field", async (t) => {
+  let conversions = 0;
+  const page = await calculatorReactHarness(t, "/time-difference?from=toronto&to=london&mode=specific&date=2027-01-14&time=09%3A00", {
+    convertLocalDateTime(input) {
+      conversions++;
+      if (input.date === "2027-01-15") throw new Error("simulated input-specific conversion failure");
+      return dateTime.convertLocalDateTime(input);
+    },
+  });
+  const oldCopy = page.button(copyControl).onClick;
+  const oldExport = page.button(calendarControl).onClick;
+  await page.go("/time-difference?from=toronto&to=london&mode=specific&date=2027-01-15&time=09%3A00&utm_source=test#calculator");
+  await page.click("Edit comparison details");
+  const failedVisit = page.location();
+  const attempts = conversions;
+  const editor = page.element("calculator-recovery-editor");
+  await page.change("recovery-to-city", "tokyo");
+  for (const [date, time, field] of [
+    ["", "09:00", "date"], ["1900-02-29", "09:00", "date"],
+    ["2027-13-01", "09:00", "date"], ["2027-01-16\n", "09:00", "date"],
+    ["2027-01-16", "", "time"], ["2027-01-16", "9:00", "time"],
+    ["2027-01-16", "23:60", "time"], ["2027-01-16", "09:00\n", "time"],
+  ]) {
+    await page.change("recovery-date", date); await page.change("recovery-time", time);
+    for (let submission = 0; submission < 2; submission++) {
+      page.element("recovery-from-city").focus();
+      await page.submit("calculator-recovery-editor");
+      assert.equal(page.focusedId(), `recovery-${field}`);
+      assert.equal(page.element("calculator-recovery-editor"), editor);
+      assert.equal(page.element("recovery-date").value, date);
+      assert.equal(page.element("recovery-time").value, time);
+      assert.equal(page.input("recovery-to-city").value, "tokyo");
+      assert.equal(page.element(`recovery-${field}-error`).getAttribute("role"), "alert");
+      assert.equal(page.input(`recovery-${field}`)["aria-invalid"], true);
+      assert.equal(page.location(), failedVisit);
+      assert.equal(conversions, attempts, "invalid drafts do not invoke the converter");
+      assert.equal(page.element("specific-date"), undefined);
+      assert.doesNotMatch(page.text(), /London is ahead of Toronto at this time/);
+      await page.invoke(oldCopy); await page.invoke(oldExport);
+      assert.equal(page.writes.length, 0); assert.equal(page.downloads.length, 0);
+    }
+  }
+  await page.change("recovery-date", "2027-01-16"); await page.change("recovery-time", "10:30");
+  await page.submit("calculator-recovery-editor");
+  assert.match(page.text(), /Tokyo is ahead of Toronto at this time/);
+  assert.equal(page.location().hash, "#calculator");
+  assert.match(page.location().search, /to=tokyo.*date=2027-01-16&time=10%3A30&utm_source=test/);
+  await page.invoke(oldCopy); await page.invoke(oldExport);
+  assert.equal(page.writes.length, 0); assert.equal(page.downloads.length, 0);
+  await page.click(copyControl); await page.click(calendarControl);
+  assert.match(page.writes[0], /to=tokyo.*date=2027-01-16&time=10%3A30$/);
+  assert.match(page.downloads[0].ics, /DTSTART:20270116T153000Z/);
+});
+
+test("real React recovery accepts Gregorian leap years and documented historical and future dates without range restrictions", async (t) => {
+  const page = await calculatorReactHarness(t, "/time-difference?from=toronto&to=london&mode=specific&date=2027-01-15&time=09%3A00", {
+    convertLocalDateTime(input) {
+      if (input.date === "2027-01-15") throw new Error("simulated input-specific conversion failure");
+      return dateTime.convertLocalDateTime(input);
+    },
+  });
+  const failedSearch = page.location().search;
+  for (const date of ["1900-01-15", "2000-02-29", "2100-01-15", "2400-02-29"]) {
+    if (page.location().search !== failedSearch) await page.go(`/time-difference${failedSearch}`);
+    await page.click("Edit comparison details");
+    assert.equal(page.input("recovery-date").min, undefined);
+    assert.equal(page.input("recovery-date").max, undefined);
+    await page.change("recovery-date", date);
+    await page.submit("calculator-recovery-editor");
+    assert.equal(page.element("calculator-recovery-editor"), undefined);
+    assert.equal(page.element("specific-date").value, date);
+    assert.match(page.text(), /at this time/);
+    assert.equal(page.button(copyControl).disabled, false);
+  }
+});
+
+test("real React recovery validation retains Retry, current-time reset and history escape", async (t) => {
+  const initial = "/time-difference?from=toronto&to=tokyo";
+  const page = await calculatorReactHarness(t, initial, {
+    convertLocalDateTime() { throw new Error("simulated persistent conversion failure"); },
+  });
+  await page.go(`${initial}&mode=specific&date=2027-01-15&time=09%3A00&utm_source=test#calculator`);
+  await page.click("Edit comparison details");
+  await page.change("recovery-date", "2027-02-30");
+  await page.submit("calculator-recovery-editor");
+  await page.click("Try calculator again");
+  assert.match(page.text(), /Calculator temporarily unavailable/);
+  assert.equal(page.element("recovery-date").value, "2027-01-15", "Retry uses the saved comparison");
+  await page.change("recovery-time", "25:00");
+  await page.submit("calculator-recovery-editor");
+  assert.equal(page.focusedId(), "recovery-time");
+  await page.click("Use current time");
+  assert.match(page.text(), /Tokyo is ahead of Toronto/);
+  assert.equal(page.location().search, "?from=toronto&to=tokyo&utm_source=test");
+  assert.equal(page.location().hash, "#calculator");
+  await page.go(-1);
+  assert.equal(page.location().search, initial.slice(initial.indexOf("?")));
+  await page.go(1);
+  assert.doesNotMatch(page.text(), /Calculator temporarily unavailable/);
+  assert.equal(page.events.length, 0);
+});
+
+test("real React recovery preserves an unchanged overlap selection and clears it when its context changes", async (t) => {
+  let unavailable = true;
+  const page = await calculatorReactHarness(t, "/time-difference?from=toronto&to=london&mode=specific&date=2027-11-07&time=01%3A30&occurrence=later", {
+    formatTimeInZone(...args) {
+      if (unavailable) throw new Error("simulated presentation outage");
+      return dateTime.formatTimeInZone(...args);
+    },
+  });
+  await page.click("Edit comparison details");
+  unavailable = false;
+  await page.submit("calculator-recovery-editor");
+  assert.equal(page.input("specific-occurrence-later").checked, true);
+  assert.match(page.location().search, /occurrence=later/);
+  unavailable = true;
+  await page.render();
+  await page.click("Edit comparison details");
+  await page.change("recovery-date", "2027-11-08");
+  unavailable = false;
+  await page.submit("calculator-recovery-editor");
+  assert.doesNotMatch(page.location().search, /occurrence=/);
+  assert.equal(page.input("specific-date").value, "2027-11-08");
+  assert.match(page.text(), /London is ahead of Toronto at this time/);
+});
+
+test("real React navigation remains usable with the recovery editor open and city repair preserves wall time", async (t) => {
+  const page = await calculatorReactHarness(t, "/time-difference?from=toronto&to=london", {
+    convertLocalDateTime(input) {
+      if (input.sourceTimeZone === "America/Toronto") throw new Error("simulated source-specific outage");
+      return dateTime.convertLocalDateTime(input);
+    },
+  });
+  const failedSearch = "?from=toronto&to=london&mode=specific&date=2027-01-15&time=09%3A00";
+  await page.go(`/time-difference${failedSearch}`);
+  await page.click("Edit comparison details");
+  await page.change("recovery-date", "2027-01-16");
+  await page.go(-1);
+  assert.match(page.text(), /Application shell.*London is ahead of Toronto/);
+  assert.equal(page.element("calculator-recovery-editor"), undefined);
+  await page.go(1);
+  assert.equal(page.location().search, failedSearch);
+  assert.match(page.text(), /Application shell.*Calculator temporarily unavailable/);
+  await page.click("Edit comparison details");
+  assert.equal(page.input("recovery-date").value, "2027-01-15", "history reopens saved values, not an unsubmitted draft");
+  await page.change("recovery-from-city", "tokyo");
+  await page.submit("calculator-recovery-editor");
+  assert.match(page.text(), /London is behind Tokyo at this time/);
+  assert.equal(page.input("specific-date").value, "2027-01-15");
+  assert.equal(page.input("specific-time").value, "09:00");
+  assert.equal(page.input("time-difference-to-city").value, "london");
+  await page.click(copyControl); await page.click(calendarControl);
+  assert.match(page.writes[0], /from=tokyo&to=london&mode=specific&date=2027-01-15&time=09%3A00$/);
+  assert.match(page.downloads[0].ics, /DTSTART:20270115T000000Z/);
+  assert.equal(page.events.length, 0);
 });

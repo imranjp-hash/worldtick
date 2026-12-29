@@ -85,11 +85,11 @@ function classifyCalculatorInput(input) {
 class CalculatorErrorBoundary extends Component {
   constructor(props) {
     super(props);
-    this.state = { failed: false, visit: props.visit };
+    this.state = { failed: false, editing: false, visit: props.visit };
   }
 
   static getDerivedStateFromProps(props, state) {
-    return props.visit !== state.visit ? { failed: false, visit: props.visit } : null;
+    return props.visit !== state.visit ? { failed: false, editing: false, visit: props.visit } : null;
   }
 
   static getDerivedStateFromError() {
@@ -100,19 +100,133 @@ class CalculatorErrorBoundary extends Component {
     if (!this.state.failed) return this.props.children;
     return (
       <section className="time-difference-page" aria-labelledby="calculator-recovery-heading"
-        style={{ padding: "80px 22px", color: "white", background: "#071120", minHeight: "100vh" }}>
-        <h1 id="calculator-recovery-heading">Calculator temporarily unavailable</h1>
-        <p role="alert">We could not display this comparison. Try again, or use current time to start a new comparison.</p>
-        <button type="button" autoFocus onClick={() => this.setState({ failed: false })}>Try calculator again</button>
-        <button type="button" onClick={this.props.onReset}>Use current time</button>
+        style={{ padding: "80px 22px", color: "white", background: "#071120", minHeight: "100vh", fontFamily: "Inter, Arial, sans-serif" }}>
+        <div className="time-difference-content" style={{ maxWidth: "900px", margin: "0 auto" }}>
+          <h1 id="calculator-recovery-heading">Calculator temporarily unavailable</h1>
+          <p className="specific-date-time-error" role="alert">We could not display this comparison. Edit the comparison details to choose another date, time, or city, try again, or use current time.</p>
+          <div className="time-difference-actions" style={{ display: "flex", flexWrap: "wrap", gap: "12px", marginTop: "28px" }}>
+            <button className="time-difference-calendar-button" type="button" autoFocus onClick={() => this.setState({ failed: false })}>Try calculator again</button>
+            <button className="time-difference-calendar-button" type="button" aria-expanded={this.state.editing}
+              aria-controls="calculator-recovery-editor" onClick={() => this.setState({ editing: true })}>Edit comparison details</button>
+            <button className="time-difference-calendar-button" type="button" onClick={this.props.onReset}>Use current time</button>
+          </div>
+          {this.state.editing && <CalculatorRecoveryEditor search={this.props.visit.search} onApply={this.props.onApply} />}
+        </div>
       </section>
     );
   }
 }
 
+// This editor must remain independent of the conversion and presentation code
+// that failed. Text inputs also keep unusable raw values visible and replaceable.
+function recoveryInputErrors({ date, time }) {
+  // Match the engine's strict Gregorian wall-field contract without converting,
+  // normalizing through Date, or imposing an additional supported-year range.
+  const [year, month, day] = date.split("-").map(Number);
+  const leapYear = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const monthDays = [31, leapYear ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  const validDate = date.length === 10 && /^\d{4}-\d{2}-\d{2}$/.test(date)
+    && month >= 1 && month <= 12 && day >= 1 && day <= monthDays[month - 1];
+  const validTime = time.length === 5 && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time);
+  return {
+    date: validDate ? null : "Choose a valid calendar date in YYYY-MM-DD format.",
+    time: validTime ? null : "Choose a valid local time in HH:mm format (00:00 to 23:59).",
+  };
+}
+
+function CalculatorRecoveryEditor({ search, onApply }) {
+  const [original] = useState(() => {
+    // Resolve URL identities only; never invoke the real conversion engine.
+    const saved = parseTimeComparisonSearch(search, () => ({ status: "invalid" }));
+    return {
+      from: saved.fromCityParameterValid ? saved.fromCity.slug : "",
+      to: saved.toCityParameterValid ? saved.toCity.slug : "",
+      date: saved.date, time: saved.time, occurrence: saved.occurrence,
+    };
+  });
+  const [draft, setDraft] = useState(original);
+  const [validation, setValidation] = useState(null);
+  const dateInput = useRef(null);
+  const timeInput = useRef(null);
+  useLayoutEffect(() => {
+    // Run after the error descriptions have been committed, including on a
+    // repeated invalid submission with identical values.
+    if (validation?.focus === "date") dateInput.current?.focus();
+    if (validation?.focus === "time") timeInput.current?.focus();
+  }, [validation]);
+  function change(field, value) {
+    setDraft((current) => ({ ...current, [field]: value }));
+    setValidation((current) => current ? { ...current, [field]: null, focus: null } : null);
+  }
+  function apply(event) {
+    event.preventDefault();
+    const fromCity = cities.find((city) => city.slug === draft.from);
+    const toCity = cities.find((city) => city.slug === draft.to);
+    if (!fromCity || !toCity) return;
+    const errors = recoveryInputErrors(draft);
+    if (errors.date || errors.time) {
+      setValidation({ ...errors, focus: errors.date ? "date" : "time" });
+      return;
+    }
+    const sameOccurrenceContext = draft.from === original.from
+      && draft.date === original.date && draft.time === original.time;
+    onApply({
+      mode: "specific", fromCity, toCity, date: draft.date, time: draft.time,
+      occurrence: sameOccurrenceContext && ["earlier", "later"].includes(original.occurrence)
+        ? original.occurrence : null,
+    });
+  }
+  return (
+    <form id="calculator-recovery-editor" className="specific-date-time-panel"
+      aria-labelledby="calculator-recovery-editor-heading" onSubmit={apply}>
+      <h2 id="calculator-recovery-editor-heading">Edit comparison details</h2>
+      <p id="calculator-recovery-help">Your saved values are shown below. Correct or replace them, then apply your changes to calculate again. No result is available until the comparison succeeds.</p>
+      <div className="specific-date-time-fields">
+        {[["from", "From city"], ["to", "To city"]].map(([field, label]) => (
+          <div key={field}>
+            <label htmlFor={`recovery-${field}-city`}>{label}</label>
+            <select id={`recovery-${field}-city`} required
+              value={cities.some((city) => city.slug === draft[field]) ? draft[field] : ""}
+              onChange={(event) => change(field, event.target.value)}
+              style={{ width: "100%", minHeight: "52px", padding: "14px 16px", borderRadius: "14px",
+                background: "#0f1d33", color: "white", border: "1px solid rgba(255,255,255,0.15)", minWidth: 0 }}>
+              <option value="">Choose a city</option>
+              {cities.map((city) => <option key={city.slug} value={city.slug}>{city.name}, {city.country}</option>)}
+            </select>
+          </div>
+        ))}
+        <div>
+          <label htmlFor="recovery-date">Date (YYYY-MM-DD)</label>
+          <input id="recovery-date" ref={dateInput} type="text" value={draft.date} autoFocus
+            aria-invalid={Boolean(validation?.date) || undefined}
+            aria-describedby={`calculator-recovery-help${validation?.date ? " recovery-date-error" : ""}`}
+            onChange={(event) => change("date", event.target.value)} />
+          {validation?.date && <p id="recovery-date-error" className="specific-date-time-error" role="alert">{validation.date}</p>}
+        </div>
+        <div>
+          <label htmlFor="recovery-time">Local time in the source city (HH:mm, 24-hour)</label>
+          <input id="recovery-time" ref={timeInput} type="text" value={draft.time}
+            aria-invalid={Boolean(validation?.time) || undefined}
+            aria-describedby={`calculator-recovery-help${validation?.time ? " recovery-time-error" : ""}`}
+            onChange={(event) => change("time", event.target.value)} />
+          {validation?.time && <p id="recovery-time-error" className="specific-date-time-error" role="alert">{validation.time}</p>}
+        </div>
+      </div>
+      <button type="submit" className="time-difference-calendar-button" style={{ marginTop: "22px" }}>Apply comparison changes</button>
+    </form>
+  );
+}
+
 export default function TimeDifferencePage() {
   const location = useLocation();
   const navigate = useNavigate();
+  function applyRecovery(nextState) {
+    navigate({
+      pathname: location.pathname,
+      search: buildInteractiveComparisonSearch(location.search, nextState),
+      hash: location.hash,
+    }, { replace: true, state: location.state });
+  }
   function resetCalculator() {
     const params = new URLSearchParams(location.search);
     const fromCity = cities.find((city) => city.slug === params.get("from")) ?? cities[0];
@@ -124,7 +238,7 @@ export default function TimeDifferencePage() {
     }, { replace: true, state: location.state });
   }
   return (
-    <CalculatorErrorBoundary visit={location} onReset={resetCalculator}>
+    <CalculatorErrorBoundary visit={location} onReset={resetCalculator} onApply={applyRecovery}>
       <TimeDifferenceCalculator />
     </CalculatorErrorBoundary>
   );
